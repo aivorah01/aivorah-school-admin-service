@@ -7,7 +7,8 @@ School admin backend: students, teachers, parents, grades and sections, classes,
 ## Endpoints
 | Route | What it does |
 |---|---|
-| `/school-admin/students` | List/filter, create, edit, status, delete, bulk status/grade, bulk import, CSV/XLSX templates |
+| `/school-admin/students` | List/filter (name, email, admission no), create, edit, status, bulk status/grade, bulk import, CSV/XLSX templates. `DELETE /students/:id` now returns 410: an account is never deleted by a school |
+| `/school-admin/students/summary`, `/lookup-existing`, `/enroll-existing`, `/transfer-requests[/:id/approve\|reject\|cancel]`, `/:id/remove-from-school`, `/:id/activity` | Stat cards; add an existing Aivorah student (exact email, 20 lookups per admin per 10 min, audited); transfers the current school approves; remove a student from the school (account, parent link and other schools' data kept). Each change is one DB transaction (aivorah-db `0039_student_school_enrollment.sql`) |
 | `/school-admin/teachers` | List, create, bulk import, templates |
 | `/school-admin/parents` | List, create, link children |
 | `/school-admin/grades-sections, /grades` | Grades and sections, archive |
@@ -62,3 +63,7 @@ npm test
 | `tests/` | `unit/`, `integration/`, `smoke/` (smoke hits the live service) |
 
 Note: `aivorah-parental-controls-service` also defaults to port 3018. Set `PORT` on one of them to run both locally.
+
+## Enrollment tests against a real database
+
+`npm run test:db` runs `tests/integration/studentEnrollment.pglite.test.js` on PGlite with the aivorah-db migration 0039 (set `AIVORAH_DB_DIR`, or keep `aivorah-db` checked out next to this repo). Plain `npm test` skips it.

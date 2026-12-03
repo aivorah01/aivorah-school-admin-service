@@ -18,7 +18,8 @@ const { provisionAccount } = require('../services/accountProvisioning');
 const { transferVerdict, moveStudentToSchool, closeApprovedRequests } = require('../services/studentTransfer');
 const { sendCredentialsEmail, sendOwnAccountCredentialsEmail } = require('../services/mailer');
 const { sortGradeNames, sortCurriculumNames, buildGradesSectionsView } = require('../services/academicStructure');
-const { deriveStatusMap, displayStatus } = require('../services/userStatus');
+const { deriveStatusMap } = require('../services/userStatus');
+const { studentDisplayStatus } = require('../services/studentEnrollment');
 const { normalizeCurriculum, curriculumAliases } = require('../services/curriculum');
 
 function effectiveSchoolId(req) {
@@ -59,8 +60,10 @@ router.get('/students', async (req, res) => {
       .eq('school_id', schoolId)
       .eq('role', 'student');
 
-    const search = String(req.query.search || '').trim();
-    if (search) query = query.or(`name.ilike.%${search}%,admission_number.ilike.%${search}%`);
+    // Name, email or admission number. Characters that would change the
+    // PostgREST filter itself (, ( ) and wildcards) are dropped.
+    const search = String(req.query.search || '').replace(/[,()%*\\]/g, ' ').trim().slice(0, 100);
+    if (search) query = query.or(`name.ilike.%${search}%,email.ilike.%${search}%,admission_number.ilike.%${search}%`);
     if (req.query.grade && req.query.grade !== 'all') query = query.eq('grade', req.query.grade);
     if (req.query.section && req.query.section !== 'all') query = query.eq('section', req.query.section);
     if (req.query.curriculum && req.query.curriculum !== 'all') query = query.in('curriculum', curriculumAliases(req.query.curriculum));
@@ -78,7 +81,7 @@ router.get('/students', async (req, res) => {
       grade: r.grade,
       section: r.section,
       curriculum: normalizeCurriculum(r.curriculum),
-      status: displayStatus(r.status, mustChangeMap.get(r.email) ?? true),
+      status: studentDisplayStatus(r.status, mustChangeMap.get(r.email) ?? true, r.last_active_at),
       joinedAt: r.created_at,
       lastActiveAt: r.last_active_at,
     }));
@@ -289,8 +292,8 @@ router.get('/students/:id', async (req, res) => {
 
     res.json({
       id: u.id, name: u.name, email: u.email, admissionNumber: u.admission_number,
-      grade: u.grade, section: u.section, curriculum: u.curriculum,
-      status: displayStatus(u.status, mustChangeMap.get(u.email) ?? true),
+      grade: u.grade, section: u.section, curriculum: normalizeCurriculum(u.curriculum),
+      status: studentDisplayStatus(u.status, mustChangeMap.get(u.email) ?? true, u.last_active_at),
       joinedAt: u.created_at,
       lastActiveAt: u.last_active_at,
       parent,
@@ -603,35 +606,16 @@ async function deleteStudentRows(userId, email) {
   }
 }
 
-async function deleteFirebaseAccountByEmail(email) {
-  try {
-    const admin = require('firebase-admin');
-    if (!admin.apps.length) return; // no credential configured — skip silently
-    const fbUser = await admin.auth().getUserByEmail(email);
-    await admin.auth().deleteUser(fbUser.uid);
-  } catch (err) {
-    if (err.code !== 'auth/user-not-found') console.warn(`[delete student] firebase auth: ${err.message}`);
-  }
-}
-
-router.delete('/students/:id', async (req, res) => {
-  if (req.adminScope.scopeType !== 'school') return res.status(400).json({ error: 'Only a school administrator can delete students' });
-  const schoolId = req.adminScope.schoolId;
-  try {
-    const { data: student } = await supabase.from('users')
-      .select('id, email').eq('id', req.params.id).eq('school_id', schoolId).eq('role', 'student').maybeSingle();
-    if (!student) return res.status(404).json({ error: 'Student not found' });
-
-    await deleteStudentRows(student.id, student.email);
-    const { error: delErr } = await supabase.from('users').delete().eq('id', student.id);
-    if (delErr) throw delErr;
-    await deleteFirebaseAccountByEmail(student.email);
-
-    res.json({ ok: true });
-  } catch (err) {
-    console.error('[DELETE /school-admin/students/:id] error:', err.message);
-    res.status(500).json({ error: err.message || 'Failed to delete student' });
-  }
+// A school admin can no longer delete a student's Aivorah account: the
+// account, login, parent link and other schools' records belong to the
+// student, not the school. POST /students/:id/remove-from-school ends the
+// enrollment instead (routes/studentEnrollment.js). (deleteStudentRows above
+// is still used to undo a half-created NEW student in POST /students.)
+router.delete('/students/:id', (req, res) => {
+  res.status(410).json({
+    error: 'Deleting a student account is no longer available. Use Remove Student from School instead.',
+    code: 'USE_REMOVE_FROM_SCHOOL',
+  });
 });
 
 // POST /school-admin/students/bulk-status  { adminEmail, studentIds: [], status }
