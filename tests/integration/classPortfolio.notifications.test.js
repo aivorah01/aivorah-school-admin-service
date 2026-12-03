@@ -8,6 +8,7 @@ jest.mock('../../services/classAccess', () => ({
   requireHomeroomTeacher: jest.fn(() => Promise.resolve({ ok: true })),
   getUserContext: jest.fn(() => Promise.resolve({ id: 't1', role: 'teacher', school_id: 'school-1', email: 'teacher@school.test' })),
   canViewClass: jest.fn(() => Promise.resolve(true)),
+  teacherClassRole: jest.fn(() => Promise.resolve({ home: true, subjects: [], allowed: true })),
 }));
 jest.mock('../../services/classPostNotifications', () => ({
   notifyClassPost: jest.fn(() => Promise.resolve({ ok: true })),
