@@ -10,7 +10,7 @@ const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
 const router = express.Router();
 const supabase = require('../services/supabase');
-const { requireHomeroomTeacher, getUserContext, canViewClass } = require('../services/classAccess');
+const { requireHomeroomTeacher, getUserContext, canViewClass, teacherClassRole } = require('../services/classAccess');
 const { notifyClassPost, clearClassPostNotifications } = require('../services/classPostNotifications');
 const { verifyIdToken } = require('../services/firebaseToken');
 const { readAttachment } = require('../services/classFeedAttachment');
@@ -57,13 +57,8 @@ async function linkedClassStudents(user, grade, section) {
 async function canReadClass(user, grade, section) {
   if (user.role === 'parent') return (await linkedClassStudents(user, grade, section)).length > 0;
   if (user.role !== 'teacher') return canViewClass(user, user.school_id, grade, section);
-  const home = await requireHomeroomTeacher(user.email, user.school_id, grade, section);
-  if (home.ok) return true;
-  const { data, error } = await supabase.from('class_timetables')
-    .select('id,timetable_slots!inner(teacher_id)').eq('school_id', user.school_id)
-    .eq('grade', grade).eq('section', section || '').eq('timetable_slots.teacher_id', user.id).limit(1);
-  if (error) throw error;
-  return !!data?.length;
+  // Home Class teacher, or a subject teacher of the class (Teaching Class or timetable period).
+  return (await teacherClassRole(user, grade, section)).allowed;
 }
 
 async function canReadPost(user, post, scope) {
@@ -265,7 +260,24 @@ function classRoster(schoolId, grade, section) {
   return section ? query.eq('section', section) : query.or('section.is.null,section.eq.');
 }
 
-router.get('/workspace', classWriter, async (req, res) => {
+// Read the class workspace: its Home Class teacher or one of its subject
+// teachers. req.classRole says which (the screen hides homeroom-only actions;
+// the write routes check again on the server).
+async function classReader(req, res, next) {
+  const { grade, section } = req.query;
+  const user = req.portfolioUser;
+  if (user.role !== 'teacher' || !user.school_id || typeof grade !== 'string') return res.status(403).json({ error: 'Class teacher access required' });
+  try {
+    const role = await teacherClassRole(user, grade, section);
+    if (!role.allowed) return res.status(403).json({ error: 'You are not a teacher of this class' });
+    req.classRole = role;
+    next();
+  } catch {
+    res.status(500).json({ error: 'Could not check class access' });
+  }
+}
+
+router.get('/workspace', classReader, async (req, res) => {
   const { grade, section } = req.query;
   const user = req.portfolioUser;
   try {
@@ -298,6 +310,7 @@ router.get('/workspace', classWriter, async (req, res) => {
       })),
     ].sort((left, right) => left.date.localeCompare(right.date) || (left.time || '').localeCompare(right.time || ''));
     res.json({
+      role: { homeClass: req.classRole.home, subjects: req.classRole.subjects },
       students: students || [],
       academicYear: school.data?.academic_year || null,
       assignmentCount: items.length,

@@ -52,7 +52,10 @@ router.get('/classes', async (req, res) => {
   }
 });
 
-// PATCH /grades/:grade/sections/:section/class-teacher  { teacherEmail: string | null }
+// PATCH /grades/:grade/sections/:section/class-teacher  { teacherEmail: string | null, expectedTeacherEmail? }
+// expectedTeacherEmail (who the admin saw as Home Class teacher) refuses the
+// change if someone else changed it meanwhile. The previous teacher's Homeroom
+// links to the class's students are removed, so their access ends at once.
 router.patch('/grades/:grade/sections/:section/class-teacher', async (req, res) => {
   if (req.adminScope.scopeType !== 'school') return res.status(400).json({ error: 'Only a school administrator can assign a class teacher' });
   const schoolId = req.adminScope.schoolId;
@@ -69,8 +72,32 @@ router.patch('/grades/:grade/sections/:section/class-teacher', async (req, res) 
     if (!grade) return res.status(404).json({ error: 'Grade not found' });
     const section = grade.sections.find((s) => s.name === sectionName);
     if (!section) return res.status(404).json({ error: 'Section not found' });
+    const previousEmail = String(section.classTeacherEmail || '').trim().toLowerCase() || null;
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'expectedTeacherEmail')) {
+      const expected = req.body.expectedTeacherEmail ? String(req.body.expectedTeacherEmail).trim().toLowerCase() : null;
+      if (expected !== previousEmail) {
+        return res.status(409).json({ error: 'The Home Class teacher was changed by someone else since you opened this page. Reload to see who it is now.', stale: true, current: previousEmail });
+      }
+    }
     section.classTeacherEmail = teacherEmail;
     await saveStructure(schoolId, grades);
+
+    // The previous Home Class teacher loses the class's Homeroom links.
+    if (previousEmail && previousEmail !== teacherEmail) {
+      try {
+        const { data: prev } = await supabase.from('users').select('id').eq('email', previousEmail).eq('school_id', schoolId).maybeSingle();
+        const { data: roster } = await supabase.from('users').select('id')
+          .eq('role', 'student').eq('school_id', schoolId).eq('grade', gradeName).eq('section', sectionName);
+        const ids = (roster || []).map((s) => s.id);
+        if (prev && ids.length) {
+          const { error: unlinkErr } = await supabase.from('teacher_student').delete()
+            .eq('teacher_id', prev.id).eq('subject', 'Homeroom').in('student_id', ids);
+          if (unlinkErr) throw unlinkErr;
+        }
+      } catch (unlinkErr) {
+        console.error('[class-teacher] removing the previous Homeroom links failed:', unlinkErr.message);
+      }
+    }
 
     // Auto-link the class teacher to every student in this grade+section, so
     // Messages/Contacts can resolve their parents without a manual DB fix.

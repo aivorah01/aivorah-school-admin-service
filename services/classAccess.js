@@ -62,4 +62,49 @@ async function canViewClass(userCtx, schoolId, grade, section) {
   return false;
 }
 
-module.exports = { requireHomeroomTeacher, getUserContext, canViewClass };
+/**
+ * A teacher's role in one class, from the database on every call (so removed
+ * access ends on the next request):
+ *   home      Home Class teacher (academic_structure classTeacherEmail)
+ *   subjects  subjects they teach there: active Teaching Class assignments
+ *             (teacher_class_assignments, aivorah-db 0041) plus, for timetables
+ *             made before assignments existed, published timetable periods.
+ * Archived grades/sections give no access.
+ */
+async function teacherClassRole(user, grade, section) {
+  const none = { home: false, subjects: [], allowed: false };
+  if (!user || user.role !== 'teacher' || !user.school_id || !String(grade || '').trim()) return none;
+  const g = String(grade).trim();
+  const s = String(section || '').trim();
+  const grades = await buildGradesSectionsView(user.school_id);
+  const gradeEntry = grades.find((x) => String(x.name).trim() === g);
+  const sectionEntry = gradeEntry?.sections.find((x) => String(x.name).trim() === s);
+  if (!gradeEntry || gradeEntry.archived || (sectionEntry && sectionEntry.archived) || (!sectionEntry && s)) return none;
+  const home = !!sectionEntry && String(sectionEntry.classTeacherEmail || '').toLowerCase().trim() === String(user.email || '').toLowerCase().trim();
+
+  const subjects = new Map();
+  const { data: assigned, error } = await supabase.from('teacher_class_assignments').select('grade, section, subject')
+    .eq('school_id', user.school_id).eq('teacher_id', user.id).eq('status', 'active');
+  if (error) throw error;
+  for (const a of assigned || []) {
+    if (String(a.grade).trim().toLowerCase() === g.toLowerCase() && String(a.section || '').trim().toLowerCase() === s.toLowerCase()) {
+      subjects.set(String(a.subject).trim().toLowerCase(), String(a.subject).trim());
+    }
+  }
+  const { data: tt, error: ttErr } = await supabase.from('class_timetables').select('id')
+    .eq('school_id', user.school_id).eq('grade', g).eq('section', s).maybeSingle();
+  if (ttErr) throw ttErr;
+  if (tt) {
+    const { data: slots, error: slotErr } = await supabase.from('timetable_slots').select('subject_name')
+      .eq('timetable_id', tt.id).eq('teacher_id', user.id);
+    if (slotErr) throw slotErr;
+    for (const sl of slots || []) {
+      const name = String(sl.subject_name || '').trim();
+      if (name && !subjects.has(name.toLowerCase())) subjects.set(name.toLowerCase(), name);
+    }
+  }
+  const list = [...subjects.values()].sort((a, b) => a.localeCompare(b));
+  return { home, subjects: list, allowed: home || list.length > 0 };
+}
+
+module.exports = { requireHomeroomTeacher, getUserContext, canViewClass, teacherClassRole };

@@ -26,6 +26,7 @@ app.use('/school-admin', require('./routes/students'));
 app.use('/school-admin', require('./routes/gradesSections'));
 app.use('/school-admin', require('./routes/classes'));
 app.use('/school-admin', require('./routes/teachers'));
+app.use('/school-admin', require('./routes/teacherAssignments'));
 app.use('/school-admin', require('./routes/parents'));
 app.use('/school-admin', require('./routes/importHistory'));
 app.use('/school-admin', require('./routes/workspaceSettings'));
