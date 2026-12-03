@@ -22,6 +22,8 @@ app.use('/school-admin', requireAdminScope);
 // (/school-admin/grades-sections, /school-admin/grades, /school-admin/classes,
 // ...) the frontend already calls — no contract change for either migrated
 // feature.
+// Before ./routes/students so /students/summary etc. are not read as a student id.
+app.use('/school-admin', require('./routes/studentEnrollment'));
 app.use('/school-admin', require('./routes/students'));
 app.use('/school-admin', require('./routes/gradesSections'));
 app.use('/school-admin', require('./routes/classes'));
