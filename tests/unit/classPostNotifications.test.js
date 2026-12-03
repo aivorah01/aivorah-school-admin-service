@@ -21,7 +21,7 @@ const usersChain = () => mockSb.supabase.from.mock.results.find((r, i) => mockSb
 
 describe('notifyClassPost', () => {
   test('fans out to every student of the class (school + grade + section) via notify_event with parents on', async () => {
-    mockSb.setTable('users', { data: STUDENTS, error: null });
+    mockSb.setTable('users', [{ data: STUDENTS, error: null }, { data: [{ email: 'mom@home.test' }], error: null }]);
     mockSb.setTable('parent_children', { data: [{ parent_email: 'mom@home.test' }], error: null });
     mockSb.setTable('user_preferences', { data: [], error: null });
     mockSb.setRpc({ data: { inserted: [{}, {}, {}] }, error: null });
@@ -46,7 +46,7 @@ describe('notifyClassPost', () => {
   });
 
   test('students and parents who turned notifications off are excluded', async () => {
-    mockSb.setTable('users', { data: STUDENTS, error: null });
+    mockSb.setTable('users', [{ data: STUDENTS, error: null }, { data: [{ email: 'mom@home.test' }, { email: 'dad@home.test' }], error: null }]);
     mockSb.setTable('parent_children', { data: [{ parent_email: 'Mom@Home.test' }, { parent_email: 'dad@home.test' }], error: null });
     mockSb.setTable('user_preferences', { data: [
       { user_email: 'mom@home.test', data: { teacherMessages: false } },
@@ -77,6 +77,20 @@ describe('notifyClassPost', () => {
     mockSb.setTable('users', { data: [], error: null });
     expect(await notifyClassPost(POST)).toMatchObject({ ok: true, skipped: 'no_students' });
     expect(mockSb.supabase.rpc).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['parents', ['s1', 's2'], ['asha@school.test', 'ravi@school.test', 'outsider@home.test']],
+    ['targeted', ['s1'], ['outsider@home.test']],
+  ])('%s limits recipients and omits the post’s private caption', async (visibility, ids, excluded) => {
+    mockSb.setTable('users', [{ data: STUDENTS }, { data: [{ email: 'mom@home.test' }] }]);
+    mockSb.setTable('parent_children', { data: [{ parent_email: 'mom@home.test' }, { parent_email: 'outsider@home.test' }] });
+    mockSb.setRpc({ data: { inserted: [] } });
+    await notifyClassPost({ ...POST, visibility, audience_student_ids: ['s1'], title: 'Private details' });
+    const event = mockSb.supabase.rpc.mock.calls[0][1].p_event;
+    expect(event.student_ids).toEqual(ids);
+    expect(event.exclude_emails).toEqual(excluded);
+    expect(JSON.stringify(event)).not.toContain('Private details');
   });
 
   test('never throws when notify_event fails (the post is already saved)', async () => {

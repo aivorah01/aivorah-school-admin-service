@@ -5,8 +5,7 @@
  * for the homeroom-teacher / reader authorization rules.
  */
 const express = require('express');
-const path = require('path');
-const { createHmac, timingSafeEqual } = require('crypto');
+const { createHmac, timingSafeEqual, randomUUID } = require('crypto');
 const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
 const router = express.Router();
@@ -14,6 +13,7 @@ const supabase = require('../services/supabase');
 const { requireHomeroomTeacher, getUserContext, canViewClass } = require('../services/classAccess');
 const { notifyClassPost, clearClassPostNotifications } = require('../services/classPostNotifications');
 const { verifyIdToken } = require('../services/firebaseToken');
+const { readAttachment } = require('../services/classFeedAttachment');
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -21,10 +21,11 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
-// Classroom photos and videos share the same upload limit.
-const MAX_FILE_SIZE = 50 * 1024 * 1024;
-const visibilityOptions = new Set(['class', 'school', 'private']);
-const postKinds = new Set(['activity', 'announcement', 'project', 'skill', 'achievement']);
+const maxMb = Math.min(100, Math.max(1, Number(process.env.CLASS_FEED_MAX_FILE_MB) || 50));
+const MAX_FILE_SIZE = Math.floor(maxMb * 1024 * 1024);
+const visibilityOptions = new Set(['class', 'school', 'private', 'parents', 'targeted']);
+const postKinds = new Set(['activity', 'announcement', 'project', 'skill', 'achievement', 'general']);
+const audienceModes = new Set(['class', 'parents', 'targeted']);
 
 router.use(async (req, res, next) => {
   const match = /^Bearer (\S+)$/i.exec(req.get('authorization') || '');
@@ -35,6 +36,7 @@ router.use(async (req, res, next) => {
   try {
     const user = await getUserContext(identity.email);
     if (!user) return res.status(401).json({ error: 'Sign in required' });
+    if (user.status === 'archived') return res.status(403).json({ error: 'Class Feed access is unavailable for this account.' });
     req.portfolioUser = user;
     res.set('Cache-Control', 'private, no-store');
     next();
@@ -43,14 +45,17 @@ router.use(async (req, res, next) => {
   }
 });
 
-async function canReadClass(user, grade, section) {
-  if (user.role === 'parent') {
+async function linkedClassStudents(user, grade, section) {
     const { data, error } = await supabase.from('parent_children')
-      .select('users!parent_children_child_id_fkey(school_id,grade,section)').eq('parent_email', user.email);
+      .select('child_id,users!parent_children_child_id_fkey(school_id,grade,section,status)').eq('parent_email', user.email);
     if (error) throw error;
-    return (data || []).some(({ users: student }) => student?.school_id === user.school_id
-      && student.grade === grade && (student.section || '') === (section || ''));
-  }
+    return (data || []).filter(({ users: student }) => student?.school_id === user.school_id
+      && student.grade === grade && (student.section || '') === (section || '') && student.status !== 'archived')
+      .map(row => row.child_id);
+}
+
+async function canReadClass(user, grade, section) {
+  if (user.role === 'parent') return (await linkedClassStudents(user, grade, section)).length > 0;
   if (user.role !== 'teacher') return canViewClass(user, user.school_id, grade, section);
   const home = await requireHomeroomTeacher(user.email, user.school_id, grade, section);
   if (home.ok) return true;
@@ -61,11 +66,21 @@ async function canReadClass(user, grade, section) {
   return !!data?.length;
 }
 
-async function canReadPost(user, post) {
+async function canReadPost(user, post, scope) {
   if (!user.school_id || user.school_id !== post.school_id || post.status === 'archived') return false;
   if (post.status !== 'published' || post.visibility === 'private') return user.email === post.created_by;
   if (post.visibility === 'school') return ['teacher', 'school_admin'].includes(user.role);
-  return canReadClass(user, post.grade, post.section);
+  const staff = ['teacher', 'school_admin'].includes(user.role);
+  if (post.visibility === 'parents' && !staff && user.role !== 'parent') return false;
+  if (post.visibility === 'targeted' && !staff) {
+    const ids = post.audience_student_ids || [];
+    if (user.role === 'parent') {
+      const linked = scope?.linked ?? await linkedClassStudents(user, post.grade, post.section);
+      return linked.some(id => ids.includes(id));
+    }
+    if (user.role !== 'student' || !ids.includes(user.id)) return false;
+  }
+  return scope?.allowed ?? canReadClass(user, post.grade, post.section);
 }
 
 async function readPost(req, res, next) {
@@ -73,6 +88,7 @@ async function readPost(req, res, next) {
     const { data, error } = await supabase.from('class_portfolio_posts').select('*').eq('id', req.params.id).maybeSingle();
     if (error) throw error;
     if (!data || !(await canReadPost(req.portfolioUser, data))) return res.status(404).json({ error: 'Post not found' });
+    req.portfolioPost = data;
     next();
   } catch {
     res.status(500).json({ error: 'Could not load this post' });
@@ -99,49 +115,45 @@ function mediaSignature(media, user, grade, section) {
 }
 
 function mediaUrl(media) {
-  return cloudinary.utils.private_download_url(media.storage_key, media.file_format, {
-    resource_type: media.file_type, type: 'authenticated', expires_at: Math.floor(Date.now() / 1000) + 900,
+  const file = media.file_type === 'file';
+  const resourceType = file ? 'raw' : media.file_type === 'audio' ? 'video' : media.file_type;
+  return cloudinary.utils.private_download_url(media.storage_key, file ? undefined : media.file_format, {
+    resource_type: resourceType, type: 'authenticated', expires_at: Math.floor(Date.now() / 1000) + 900,
+    ...(file ? { attachment: true } : {}),
   });
 }
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_FILE_SIZE },
-  fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase().replace('.', '');
-    const mime = file.mimetype || '';
-    const validExt  = /^(png|jpg|jpeg|gif|webp|mp4|mov|webm|m4v)$/.test(ext);
-    const validMime = /^(image\/(jpeg|png|gif|webp)|video\/(mp4|quicktime|webm|x-m4v))$/.test(mime);
-    if (validExt && validMime) return cb(null, true);
-    cb(new Error('Only images (JPG, PNG, GIF, WebP) and video (MP4, MOV, WEBM) are allowed'));
-  },
 });
 
 // POST /class-portfolio/upload — multipart 'file' → Cloudinary.
 router.post('/upload', classWriter, (req, res, next) => {
   upload.single('file')(req, res, (err) => {
-    if (err) return res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'Files must be 50 MB or smaller.' : err.message });
+    if (err) return res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? `Files must be ${maxMb} MB or smaller.` : 'Could not read the upload.' });
     next();
   });
 }, async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
   try {
-    const mime = req.file.mimetype || '';
-    const fileType = mime.startsWith('video/') ? 'video' : 'image';
-    const dataUri = `data:${mime};base64,${req.file.buffer.toString('base64')}`;
-    const result = await cloudinary.uploader.upload(dataUri, {
-      folder: 'aivorah/class_portfolio',
-      resource_type: fileType,
-      type: 'authenticated',
+    const format = readAttachment(req.file);
+    if (!format) return res.status(415).json({ error: 'Unsupported file or file contents do not match its extension.' });
+    const result = await new Promise((resolve, reject) => {
+      const stream = cloudinary.uploader.upload_stream({
+        resource_type: format.resourceType, type: 'authenticated',
+        public_id: `aivorah/class_portfolio/${randomUUID()}${format.type === 'file' ? `.${format.ext}` : ''}`,
+      }, (error, result) => error ? reject(error) : resolve(result));
+      stream.end(req.file.buffer);
     });
     const media = {
-      storage_key: result.public_id, file_format: result.format, file_type: fileType,
+      storage_key: result.public_id, file_format: result.format || format.ext, file_type: format.type,
       file_name: req.file.originalname, file_size: req.file.size,
     };
     res.json({
       url: mediaUrl(media),
       name: req.file.originalname,
       size: req.file.size,
-      type: fileType,
+      type: format.type,
       storageKey: media.storage_key,
       format: media.file_format,
       signature: mediaSignature(media, req.portfolioUser, req.query.grade, req.query.section),
@@ -166,7 +178,21 @@ async function fetchStudentNames(ids) {
   return new Map((data || []).map((u) => [u.id, u.name]));
 }
 
-async function serializePosts(posts, viewerUserId) {
+async function readableReferences(ids, viewer, grade, section, scope) {
+  const unique = [...new Set(ids.filter(Boolean))];
+  if (!unique.length) return new Map();
+  const { data, error } = await supabase.from('class_portfolio_posts')
+    .select('id,school_id,grade,section,status,visibility,created_by,created_at,title,caption,audience_student_ids')
+    .eq('school_id', viewer.school_id).eq('grade', grade).eq('section', section || '').in('id', unique);
+  if (error) throw error;
+  const refs = await Promise.all((data || []).map(async post => {
+    if (post.status !== 'published' || !(await canReadPost(viewer, post, scope))) return null;
+    return [post.id, { id: post.id, caption: (post.title || post.caption || 'Class post').slice(0, 160), createdAt: post.created_at }];
+  }));
+  return new Map(refs.filter(Boolean));
+}
+
+async function serializePosts(posts, viewer, scope) {
   const ids = posts.map((p) => p.id);
   if (!ids.length) return [];
 
@@ -186,6 +212,7 @@ async function serializePosts(posts, viewerUserId) {
 
   const nameMap = await fetchNames(posts.map((p) => p.created_by));
   const studentNameMap = await fetchStudentNames((tags || []).map((t) => t.student_id));
+  const references = await readableReferences(posts.map(p => p.referenced_post_id), viewer, posts[0].grade, posts[0].section, scope);
 
   const attByPost = groupBy(attachments || [], 'post_id');
   const tagsByPost = groupBy(tags || [], 'post_id');
@@ -197,6 +224,10 @@ async function serializePosts(posts, viewerUserId) {
     grade: p.grade,
     section: p.section,
     caption: p.caption,
+    title: p.title || '',
+    pinned: !!p.pinned,
+    audienceStudentIds: p.created_by === viewer.email ? p.audience_student_ids || [] : undefined,
+    reference: references.get(p.referenced_post_id) || null,
     status: p.status,
     visibility: p.visibility || 'class',
     kind: p.kind || 'activity',
@@ -211,7 +242,7 @@ async function serializePosts(posts, viewerUserId) {
       studentId: t.student_id, studentName: studentNameMap.get(t.student_id) || null,
     })),
     likeCount: (likesByPost.get(p.id) || []).length,
-    isLiked: viewerUserId ? (likesByPost.get(p.id) || []).some((l) => l.user_id === viewerUserId) : false,
+    isLiked: (likesByPost.get(p.id) || []).some((l) => l.user_id === viewer.id),
     commentCount: (commentsByPost.get(p.id) || []).length,
     folderId: p.folder_id || null,
     folderName: folderMap.get(p.folder_id)?.name || null,
@@ -288,7 +319,8 @@ router.get('/posts', async (req, res) => {
   try {
     const userCtx = req.portfolioUser;
     if (!userCtx.school_id) return res.json({ posts: [] });
-    const allowed = await canReadClass(userCtx, grade, section);
+    const linked = userCtx.role === 'parent' ? await linkedClassStudents(userCtx, grade, section) : null;
+    const allowed = linked ? linked.length > 0 : await canReadClass(userCtx, grade, section);
     const staff = ['teacher', 'school_admin'].includes(userCtx.role);
     if (!allowed && !staff) return res.status(403).json({ error: 'Not authorized to view this class' });
 
@@ -301,13 +333,10 @@ router.get('/posts', async (req, res) => {
       .order('created_at', { ascending: false });
     const { data: posts, error } = await query;
     if (error) throw error;
-
-    const visible = (posts || []).filter((post) => {
-      if (post.status === 'archived') return false;
-      if (post.status !== 'published' || post.visibility === 'private') return post.created_by === userCtx.email;
-      return post.visibility === 'school' ? staff : allowed;
-    });
-    res.json({ posts: await serializePosts(visible, userCtx.id) });
+    const scope = { allowed, linked };
+    const visibility = await Promise.all((posts || []).map(post => canReadPost(userCtx, post, scope)));
+    const visible = (posts || []).filter((_post, index) => visibility[index]);
+    res.json({ posts: await serializePosts(visible, userCtx, scope) });
   } catch (err) {
     console.error('[GET /class-portfolio/posts] error:', err.message);
     res.status(500).json({ error: 'Failed to load posts' });
@@ -317,16 +346,22 @@ router.get('/posts', async (req, res) => {
 // Create a post or update an existing draft with the verified teacher's class.
 async function savePost(req, res) {
   const {
-    grade, section = '', caption = '', status = 'draft', attachments = [], studentIds = [],
-    folderId = null, visibility = 'class', kind = 'activity', learningOutcomes = [],
+    grade, section = '', caption = '', title = '', status = 'draft', attachments = [], studentIds = [],
+    folderId = null, visibility = 'class', kind = 'activity', learningOutcomes = [], audienceStudentIds = [],
+    referencedPostId = null,
   } = req.body || {};
   const { email: teacherEmail, school_id: schoolId, role } = req.portfolioUser;
   if (role !== 'teacher' || !schoolId) return res.status(403).json({ error: 'Class teacher access required' });
   if (typeof grade !== 'string' || !grade.trim() || typeof section !== 'string'
-    || typeof caption !== 'string' || caption.length > 8000 || (!caption.trim() && !attachments?.length)
+    || typeof caption !== 'string' || caption.length > 8000
+    || typeof title !== 'string' || title.trim().length > 160
+    || (!caption.trim() && !attachments?.length && !(status === 'draft' && title.trim()))
+    || (referencedPostId !== null && (typeof referencedPostId !== 'string' || !referencedPostId || referencedPostId.length > 64))
     || !['draft', 'published'].includes(status) || !visibilityOptions.has(visibility) || !postKinds.has(kind)
     || !Array.isArray(attachments) || attachments.length > 10
     || !Array.isArray(studentIds) || studentIds.length > 200 || studentIds.some((id) => typeof id !== 'string')
+    || !Array.isArray(audienceStudentIds) || audienceStudentIds.length > 200 || audienceStudentIds.some(id => typeof id !== 'string')
+    || (visibility === 'targeted' && status === 'published' && !audienceStudentIds.length)
     || !Array.isArray(learningOutcomes) || learningOutcomes.length > 20
     || learningOutcomes.some((outcome) => typeof outcome !== 'string' || outcome.trim().length > 160)
     || (folderId !== null && typeof folderId !== 'string')) {
@@ -349,10 +384,15 @@ async function savePost(req, res) {
     }
 
     const ids = [...new Set(studentIds)];
-    if (ids.length) {
-      const { data, error } = await classRoster(schoolId, grade, section).in('id', ids);
+    const audience = visibility === 'targeted' ? [...new Set(audienceStudentIds)] : [];
+    const rosterIds = [...new Set([...ids, ...audience])];
+    if (rosterIds.length) {
+      const { data, error } = await classRoster(schoolId, grade, section).in('id', rosterIds);
       if (error) throw error;
-      if (data?.length !== ids.length) return res.status(400).json({ error: 'Select students from this class.' });
+      if (data?.length !== rosterIds.length) return res.status(400).json({ error: 'Select students from this class.' });
+    }
+    if (referencedPostId && !(await readableReferences([referencedPostId], req.portfolioUser, grade, section)).has(referencedPostId)) {
+      return res.status(404).json({ error: 'The referenced post is unavailable.' });
     }
     if (folderId) {
       const { data, error } = await supabase.from('class_portfolio_folders').select('id')
@@ -365,12 +405,15 @@ async function savePost(req, res) {
     const retained = new Set();
     for (const a of attachments) {
       if (a && typeof a.id === 'string' && priorMedia.has(a.id) && !retained.has(a.id)) {
+        if (['parents', 'targeted', 'private'].includes(visibility) && !priorMedia.get(a.id).storage_key) {
+          return res.status(400).json({ error: 'Remove and re-upload older attachments to use restricted visibility.' });
+        }
         media.push({ ...priorMedia.get(a.id), position: media.length });
         retained.add(a.id);
         continue;
       }
       if (!a || typeof a.storageKey !== 'string' || typeof a.format !== 'string'
-        || typeof a.name !== 'string' || !['image', 'video'].includes(a.type) || !Number.isInteger(a.size)
+        || typeof a.name !== 'string' || !['image', 'video', 'audio', 'file'].includes(a.type) || !Number.isInteger(a.size)
         || typeof a.signature !== 'string' || !/^[a-f0-9]{64}$/.test(a.signature)) {
         return res.status(400).json({ error: 'Upload each attachment from this class before saving.' });
       }
@@ -391,6 +434,9 @@ async function savePost(req, res) {
         grade,
         section,
         caption: caption.trim(),
+        title: title.trim(),
+        audience_student_ids: audience,
+        referenced_post_id: referencedPostId,
         status,
         created_by: teacherEmail,
         folder_id: folderId,
@@ -405,9 +451,9 @@ async function savePost(req, res) {
     if (error) throw error;
     if (!post?.id) return res.status(409).json({ error: 'This draft has already been published or deleted.' });
 
-    if (post.status === 'published' && visibility === 'class') await notifyClassPost(post);
+    if (post.status === 'published' && audienceModes.has(visibility)) await notifyClassPost(post);
 
-    const [serialized] = await serializePosts([post], null);
+    const [serialized] = await serializePosts([post], req.portfolioUser);
     res.status(draftId ? 200 : 201).json(serialized);
   } catch (err) {
     console.error('[POST /class-portfolio/posts] error:', err.message);
@@ -417,6 +463,47 @@ async function savePost(req, res) {
 
 router.post('/posts', savePost);
 router.put('/posts/:id', savePost);
+router.get('/posts/:id', readPost, async (req, res) => {
+  try {
+    const [post] = await serializePosts([req.portfolioPost], req.portfolioUser);
+    res.json(post);
+  } catch {
+    res.status(500).json({ error: 'Could not load this post.' });
+  }
+});
+
+router.patch('/posts/:id/options', readPost, async (req, res) => {
+  const { studentIds, pinned } = req.body || {};
+  const post = req.portfolioPost;
+  const user = req.portfolioUser;
+  if (user.role !== 'teacher' || post.created_by !== user.email || post.status !== 'published') {
+    return res.status(403).json({ error: 'Only the author can update this post.' });
+  }
+  if ((studentIds === undefined && pinned === undefined)
+    || (pinned !== undefined && typeof pinned !== 'boolean')
+    || (studentIds !== undefined && (!Array.isArray(studentIds) || studentIds.length > 200 || studentIds.some(id => typeof id !== 'string')))) {
+    return res.status(400).json({ error: 'Check the selected tags.' });
+  }
+  try {
+    const access = await requireHomeroomTeacher(user.email, post.school_id, post.grade, post.section);
+    if (!access.ok) return res.status(access.statusCode).json({ error: access.error });
+    const ids = studentIds === undefined ? null : [...new Set(studentIds)];
+    if (ids?.length) {
+      const { data, error } = await classRoster(post.school_id, post.grade, post.section).in('id', ids);
+      if (error) throw error;
+      if (data?.length !== ids.length) return res.status(400).json({ error: 'Select students from this class.' });
+    }
+    const { data, error } = await supabase.rpc('update_class_portfolio_post_options', {
+      post_id_arg: post.id, school_id_arg: post.school_id, author_arg: user.email,
+      tags_arg: ids, pinned_arg: pinned ?? null,
+    });
+    if (error) throw error;
+    if (!data) return res.status(409).json({ error: 'The post is no longer available.' });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'Could not update this post.' });
+  }
+});
 
 // POST /class-portfolio/posts/:id/publish
 router.post('/posts/:id/publish', async (req, res) => {
@@ -428,12 +515,15 @@ router.post('/posts/:id/publish', async (req, res) => {
     if (!scopeCheck.ok) return res.status(scopeCheck.statusCode).json({ error: scopeCheck.error });
 
     if (post.status !== 'draft') return res.status(409).json({ error: 'Only drafts can be published.' });
+    if (post.visibility === 'targeted' && !post.audience_student_ids?.length) {
+      return res.status(400).json({ error: 'Select at least one recipient before publishing.' });
+    }
     const { data: published, error } = await supabase.from('class_portfolio_posts')
       .update({ status: 'published', updated_at: new Date().toISOString() })
       .eq('id', post.id).eq('status', 'draft').select('id').maybeSingle();
     if (error) throw error;
 
-    if (published && (!post.visibility || post.visibility === 'class')) await notifyClassPost({ ...post, status: 'published' });
+    if (published && audienceModes.has(post.visibility || 'class')) await notifyClassPost({ ...post, status: 'published' });
 
     res.json({ ok: true });
   } catch (err) {
@@ -487,8 +577,11 @@ router.get('/posts/:id/comments', readPost, async (req, res) => {
       .from('class_portfolio_comments').select('*').eq('post_id', req.params.id).order('created_at');
     if (error) throw error;
     const nameMap = await fetchStudentNames((comments || []).map((c) => c.user_id));
+    const { grade, section } = req.portfolioPost;
+    const references = await readableReferences((comments || []).map(c => c.referenced_post_id), req.portfolioUser, grade, section);
     res.json((comments || []).map((c) => ({
       id: c.id, body: c.body, createdAt: c.created_at, userId: c.user_id, userName: nameMap.get(c.user_id) || null,
+      replyTo: c.reply_to || null, reference: references.get(c.referenced_post_id) || null,
     })));
   } catch (err) {
     console.error('[GET /class-portfolio/posts/:id/comments] error:', err.message);
@@ -498,19 +591,34 @@ router.get('/posts/:id/comments', readPost, async (req, res) => {
 
 // POST /class-portfolio/posts/:id/comments { body }
 router.post('/posts/:id/comments', readPost, async (req, res) => {
-  const { body } = req.body || {};
+  const { body, replyTo = null, referencedPostId = null } = req.body || {};
   if (typeof body !== 'string' || !body.trim() || body.length > 3000) return res.status(400).json({ error: 'Enter a comment under 3,000 characters.' });
+  if ([replyTo, referencedPostId].some(id => id !== null && (typeof id !== 'string' || !id || id.length > 64))) {
+    return res.status(400).json({ error: 'Invalid reply reference.' });
+  }
   try {
     const userCtx = req.portfolioUser;
     if (userCtx.role !== 'parent' && userCtx.role !== 'teacher' && userCtx.role !== 'school_admin') {
       return res.status(403).json({ error: 'Only parents and teachers can comment' });
     }
+    if (replyTo) {
+      const { data, error } = await supabase.from('class_portfolio_comments').select('id')
+        .eq('post_id', req.params.id).eq('id', replyTo).maybeSingle();
+      if (error) throw error;
+      if (!data) return res.status(404).json({ error: 'Reply not found on this post.' });
+    }
+    const { grade, section } = req.portfolioPost;
+    const references = await readableReferences([referencedPostId], userCtx, grade, section);
+    if (referencedPostId && !references.has(referencedPostId)) return res.status(404).json({ error: 'The referenced post is unavailable.' });
     const { data: comment, error } = await supabase
       .from('class_portfolio_comments')
-      .insert({ post_id: req.params.id, user_id: userCtx.id, body: body.trim() })
+      .insert({ post_id: req.params.id, user_id: userCtx.id, body: body.trim(), reply_to: replyTo, referenced_post_id: referencedPostId })
       .select('*').single();
     if (error) throw error;
-    res.status(201).json({ id: comment.id, body: comment.body, createdAt: comment.created_at, userId: comment.user_id });
+    res.status(201).json({
+      id: comment.id, body: comment.body, createdAt: comment.created_at, userId: comment.user_id,
+      replyTo, reference: references.get(referencedPostId) || null,
+    });
   } catch (err) {
     console.error('[POST /class-portfolio/posts/:id/comments] error:', err.message);
     res.status(500).json({ error: 'Failed to add comment' });

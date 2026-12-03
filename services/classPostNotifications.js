@@ -34,23 +34,40 @@ async function optedOutEmails(emails) {
 async function notifyClassPost(post) {
   try {
     if (!post?.id || post.status !== 'published') return { ok: false, skipped: 'not_published' };
+    if (post.visibility && !['class', 'parents', 'targeted'].includes(post.visibility)) {
+      return { ok: true, skipped: 'private_audience' };
+    }
     const { data: rows, error } = await supabase
       .from('users')
-      .select('id, email, section')
+      .select('id, email, section, status')
       .eq('school_id', post.school_id)
       .eq('grade', post.grade)
       .eq('role', 'student');
     if (error) throw error;
     // Section filtered here so a null section matches a post with no section.
-    const students = (rows || []).filter((s) => (s.section || '') === (post.section || ''));
+    const students = (rows || []).filter((s) => s.status !== 'archived' && (s.section || '') === (post.section || '')
+      && (post.visibility !== 'targeted' || (post.audience_student_ids || []).includes(s.id)));
     if (!students?.length) return { ok: true, skipped: 'no_students' };
 
     const studentIds = students.map((s) => s.id);
-    const { data: links } = await supabase.from('parent_children').select('parent_email').in('child_id', studentIds);
-    const excluded = await optedOutEmails([...students.map((s) => s.email), ...(links || []).map((l) => l.parent_email)]);
+    const { data: links, error: linksError } = await supabase.from('parent_children').select('parent_email').in('child_id', studentIds);
+    if (linksError) throw linksError;
+    const parentEmails = [...new Set((links || []).map(l => l.parent_email?.toLowerCase()).filter(Boolean))];
+    const studentEmails = students.map(s => s.email).filter(Boolean);
+    const excluded = await optedOutEmails([...studentEmails, ...parentEmails]);
+    if (post.visibility === 'parents') excluded.push(...studentEmails.map(email => email.toLowerCase()));
+    if (parentEmails.length) {
+      const { data: parents, error: parentsError } = await supabase.from('users').select('email,status')
+        .eq('school_id', post.school_id).eq('role', 'parent').in('email', parentEmails);
+      if (parentsError) throw parentsError;
+      const allowed = new Set((parents || []).filter(parent => parent.status !== 'archived').map(parent => parent.email?.toLowerCase()));
+      excluded.push(...parentEmails.filter(email => !allowed.has(email)));
+    }
 
     const label = classLabel(post.grade, post.section);
-    const body = snippet(post.caption) || 'New photos and updates from class';
+    const body = post.visibility && post.visibility !== 'class'
+      ? 'Open Class Feed to read the update.'
+      : snippet(post.title || post.caption) || 'New photos and updates from class';
     const { data, error: rpcErr } = await supabase.rpc('notify_event', {
       p_event: {
         type: 'class_post',
