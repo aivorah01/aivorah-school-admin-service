@@ -162,4 +162,13 @@ describeDb('teaching classes on PGlite', () => {
     expect((await request(app).get('/class-portfolio/workspace?grade=Grade 3&section=A').set(as('priya@alpha.test'))).status).toBe(403);
     expect((await request(app).get('/class-portfolio/workspace?grade=Grade 3&section=A').set(as('ravi@alpha.test'))).body.role.homeClass).toBe(true);
   });
+
+  test('the subject profile is saved by the admin endpoint and grants no class access by itself', async () => {
+    const r = await request(app).put(`/school-admin/teachers/${RAVI}/profile-subjects`).set(as(ADMIN)).send({ teaches: [{ curriculum: 'IB PYP', grade: 'Grade 5', subjects: ['Mathematics', 'Mathematics'] }] });
+    expect(r.status).toBe(200);
+    const [pref] = await q("select data from user_preferences where user_email = 'ravi@alpha.test'");
+    expect(pref.data.teaches).toEqual([{ curriculum: 'IB PYP', grade: 'Grade 5', subjects: ['Mathematics'] }]);
+    expect((await request(app).get('/class-portfolio/workspace?grade=Grade 5&section=B').set(as('ravi@alpha.test'))).status).toBe(403);
+    expect((await request(app).put(`/school-admin/teachers/${RAVI}/profile-subjects`).set(as('ravi@alpha.test')).send({ teaches: [] })).status).toBe(403);
+  });
 });

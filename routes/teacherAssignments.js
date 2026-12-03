@@ -249,4 +249,30 @@ router.delete('/teachers/:id/assignments/:aid', async (req, res) => {
   } catch (err) { fail('DELETE assignment', res, err); }
 });
 
+// PUT /teachers/:id/profile-subjects { teaches: [{ curriculum, grade, subjects[] }] }
+// The teacher's subject profile (what they can teach), kept in
+// user_preferences.data.teaches as before. It grants no class access by itself:
+// classes come from the Home Class and Teaching Classes.
+router.put('/teachers/:id/profile-subjects', async (req, res) => {
+  const schoolId = schoolOf(req, res);
+  if (!schoolId) return;
+  try {
+    const teacher = await loadTeacher(schoolId, req.params.id);
+    if (!teacher) return res.status(404).json({ error: 'That teacher was not found in this school' });
+    const raw = Array.isArray(req.body?.teaches) ? req.body.teaches : null;
+    if (!raw) return res.status(400).json({ error: 'teaches must be a list' });
+    const teaches = raw.slice(0, 20).map((e) => ({
+      curriculum: normalizeCurriculum(e?.curriculum || '') || '',
+      grade: norm(e?.grade),
+      subjects: [...new Set((Array.isArray(e?.subjects) ? e.subjects : []).map(norm).filter(Boolean))].slice(0, 30),
+    })).filter((e) => e.curriculum && e.grade);
+    const { data: pref, error: readErr } = await supabase.from('user_preferences').select('data').eq('user_email', teacher.email).maybeSingle();
+    if (readErr) throw readErr;
+    const data = { ...(pref?.data || {}), teaches, teachCurriculum: teaches[0]?.curriculum || null, teachGrade: teaches[0]?.grade || null };
+    const { error } = await supabase.from('user_preferences').upsert({ user_email: teacher.email, data });
+    if (error) throw error;
+    res.json({ ok: true, teaches });
+  } catch (err) { fail('PUT profile-subjects', res, err); }
+});
+
 module.exports = router;
